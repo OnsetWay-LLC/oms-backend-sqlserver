@@ -1,5 +1,6 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { pool, mssql, mapRow, mapRows } from "../../lib/db/index";
+import { authenticate, canAccessSubtask, canAccessStory, canAccessEpic } from "../middlewares/auth";
 
 const router: IRouter = Router();
 
@@ -28,10 +29,18 @@ async function attachAssignees(subtaskIds: number[]) {
   }
 }
 
-router.get("/", async (req: Request, res: Response) => {
+router.get("/", authenticate, async (req: Request, res: Response) => {
   try {
     const { storyId } = req.query;
     if (!storyId) { res.status(400).json({ error: "Bad request", message: "storyId required" }); return; }
+    
+    // Check story access
+    const hasAccess = await canAccessStory(req.userId!, parseInt(storyId as string));
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "You do not have access to this story's subtasks" });
+      return;
+    }
+
     const result = await pool.request()
       .input("sid", mssql.Int, parseInt(storyId as string))
       .query("SELECT * FROM subtasks WHERE story_id = @sid");
@@ -44,10 +53,17 @@ router.get("/", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/", async (req: Request, res: Response) => {
+router.post("/", authenticate, async (req: Request, res: Response) => {
   try {
     const { storyId, title, assigneeIds } = req.body as { storyId: number; title: string; assigneeIds?: number[] };
     if (!storyId || !title) { res.status(400).json({ error: "Bad request", message: "storyId and title required" }); return; }
+
+    const hasAccess = await canAccessEpic(req.userId!);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners or Admins can create subtasks" });
+      return;
+    }
+
     const result = await pool.request()
       .input("storyId", mssql.Int, Number(storyId))
       .input("title", mssql.NVarChar, title.trim())
@@ -69,9 +85,16 @@ router.post("/", async (req: Request, res: Response) => {
   }
 });
 
-router.patch("/:id", async (req: Request, res: Response) => {
+router.patch("/:id", authenticate, async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
+    
+    const hasAccess = await canAccessSubtask(req.userId!, id);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "You do not have permission to modify this subtask" });
+      return;
+    }
+
     const { completed, title, assigneeIds } = req.body as { completed?: boolean; title?: string; assigneeIds?: number[] };
     const sets: string[] = [];
     const r = pool.request().input("id", mssql.Int, id);
@@ -99,9 +122,14 @@ router.patch("/:id", async (req: Request, res: Response) => {
   }
 });
 
-router.delete("/:id", async (req: Request, res: Response) => {
+router.delete("/:id", authenticate, async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
+    const hasAccess = await canAccessEpic(req.userId!); // PO or Admin can delete
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners or Admins can delete subtasks" });
+      return;
+    }
     await pool.request().input("id", mssql.Int, id).query("DELETE FROM subtasks WHERE id = @id");
     res.json({ success: true });
   } catch (e: any) {

@@ -1,6 +1,8 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { pool, mssql, mapRow, mapRows } from "../../lib/db/index";
 import { notify, getQaUsers } from "../lib/notify";
+import { authenticate, canAccessStory, canAccessEpic } from "../middlewares/auth";
+import { isValidPriority, isValidStoryStatus, VALID_STORY_STATUSES, VALID_PRIORITIES } from "../lib/constants";
 
 const router: IRouter = Router();
 
@@ -11,7 +13,7 @@ function g(row: any, snake: string): any {
   return row[camel];
 }
 
-async function getStoryWithDetails(storyId: number) {
+async function getStoryWithDetails(storyId: number): Promise<any> {
   const sResult = await pool.request()
     .input("id", mssql.Int, storyId)
     .query("SELECT TOP 1 * FROM stories WHERE id = @id");
@@ -25,7 +27,7 @@ async function getStoryWithDetails(storyId: number) {
       .input("sid", mssql.Int, storyId)
       .query("SELECT u.* FROM story_assignees sa INNER JOIN users u ON sa.user_id = u.id WHERE sa.story_id = @sid");
     assignees = mapRows(aResult.recordset);
-  } catch {}
+  } catch { }
 
   let epic = null;
   if (story.epicId) {
@@ -39,12 +41,12 @@ async function getStoryWithDetails(storyId: number) {
           .query("SELECT COUNT(*) AS cnt FROM stories WHERE epic_id = @eid");
         epic = { ...mapRow(eResult.recordset[0]), storiesCount: cResult.recordset[0].cnt };
       }
-    } catch {}
+    } catch { }
   }
   return { ...story, title, assignees, epic };
 }
 
-router.get("/", async (req: Request, res: Response) => {
+router.get("/", authenticate, async (req: Request, res: Response) => {
   try {
     const { epicId, sprintId, projectId, backlog, status } = req.query;
     const conditions: string[] = [];
@@ -55,7 +57,14 @@ router.get("/", async (req: Request, res: Response) => {
     if (projectId) { conditions.push("project_id = @projectId"); r.input("projectId", mssql.Int, parseInt(projectId as string)); }
     if (backlog === "true") conditions.push("sprint_id IS NULL");
     if (backlog === "false") conditions.push("sprint_id IS NOT NULL");
-    if (status && status !== "all") { conditions.push("status = @status"); r.input("status", mssql.NVarChar, status as string); }
+    if (status && status !== "all") {
+      if (!isValidStoryStatus(status)) {
+        res.status(400).json({ error: "Bad request", message: `Invalid status. Valid: ${VALID_STORY_STATUSES.join(', ')}` });
+        return;
+      }
+      conditions.push("status = @status");
+      r.input("status", mssql.NVarChar, status as string);
+    }
     const where = conditions.length > 0 ? " WHERE " + conditions.join(" AND ") : "";
     const result = await r.query("SELECT * FROM stories" + where);
     const stories = await Promise.all(result.recordset.map((s: any) => getStoryWithDetails(s.id)));
@@ -65,14 +74,34 @@ router.get("/", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/", async (req: Request, res: Response) => {
+router.post("/", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check if PO or admin
+    const hasAccess = await canAccessEpic(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can create stories" });
+      return;
+    }
+
     const summary = req.body.summary || req.body.title;
     const { description, priority, storyPoints, epicId, projectId, sprintId, githubUrl, assigneeIds } = req.body;
     if (!summary || !projectId) {
       res.status(400).json({ error: "Bad request", message: "Title/summary and projectId required" });
       return;
     }
+
+    // Validate priority
+    if (priority && !isValidPriority(priority)) {
+      res.status(400).json({ error: "Bad request", message: `Invalid priority. Valid: ${VALID_PRIORITIES.join(', ')}` });
+      return;
+    }
+
     let storyId = "ST-001";
     try {
       const maxResult = await pool.request().query(
@@ -105,23 +134,23 @@ router.post("/", async (req: Request, res: Response) => {
         await pool.request()
           .input("sid", mssql.Int, newId).input("uid", mssql.Int, uid)
           .query("INSERT INTO story_assignees (story_id, user_id) VALUES (@sid, @uid)");
-      } catch {}
+      } catch { }
     }
 
     try {
       await notify({
         type: "task_created", title: "Story Created",
         message: `New story "${summary}" (${storyId}) was created`,
-        entityId: newId, entityType: "story", notifyManagers: true, excludeUserId: req.session?.userId,
+        entityId: newId, entityType: "story", notifyManagers: true, excludeUserId: userId,
       });
       if (parsedAssigneeIds.length > 0) {
         await notify({
           type: "task_assigned", title: "Story Assigned to You",
           message: `You have been assigned to story "${summary}" (${storyId})`,
-          entityId: newId, entityType: "story", recipientIds: parsedAssigneeIds, excludeUserId: req.session?.userId,
+          entityId: newId, entityType: "story", recipientIds: parsedAssigneeIds, excludeUserId: userId,
         });
       }
-    } catch {}
+    } catch { }
 
     const r2 = await getStoryWithDetails(newId);
     res.status(201).json(r2);
@@ -130,7 +159,7 @@ router.post("/", async (req: Request, res: Response) => {
   }
 });
 
-router.get("/:id", async (req: Request, res: Response) => {
+router.get("/:id", authenticate, async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
     const result = await getStoryWithDetails(id);
@@ -141,8 +170,21 @@ router.get("/:id", async (req: Request, res: Response) => {
   }
 });
 
-router.put("/:id", async (req: Request, res: Response) => {
+router.put("/:id", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check access
+    const hasAccess = await canAccessStory(userId, parseInt(req.params.id));
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "You cannot modify this story" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     const summary = req.body.summary || req.body.title;
     const { description, priority, storyPoints, epicId, sprintId, status, githubUrl, assigneeIds } = req.body;
@@ -150,8 +192,22 @@ router.put("/:id", async (req: Request, res: Response) => {
     const r = pool.request().input("id", mssql.Int, id);
     if (summary) { sets.push("summary = @summary"); r.input("summary", mssql.NVarChar, summary); }
     if (description !== undefined) { sets.push("description = @desc"); r.input("desc", mssql.NVarChar, description); }
-    if (priority) { sets.push("priority = @priority"); r.input("priority", mssql.NVarChar, priority); }
-    if (status) { sets.push("status = @status"); r.input("status", mssql.NVarChar, status); }
+    if (priority) {
+      if (!isValidPriority(priority)) {
+        res.status(400).json({ error: "Bad request", message: `Invalid priority. Valid: ${VALID_PRIORITIES.join(', ')}` });
+        return;
+      }
+      sets.push("priority = @priority");
+      r.input("priority", mssql.NVarChar, priority);
+    }
+    if (status) {
+      if (!isValidStoryStatus(status)) {
+        res.status(400).json({ error: "Bad request", message: `Invalid status. Valid: ${VALID_STORY_STATUSES.join(', ')}` });
+        return;
+      }
+      sets.push("status = @status");
+      r.input("status", mssql.NVarChar, status);
+    }
     if (storyPoints !== undefined) { sets.push("story_points = @sp"); r.input("sp", mssql.Int, storyPoints ? parseInt(storyPoints) : null); }
     if (epicId !== undefined) { sets.push("epic_id = @epicId"); r.input("epicId", mssql.Int, epicId ? parseInt(epicId) : null); }
     if (sprintId !== undefined) {
@@ -172,7 +228,7 @@ router.put("/:id", async (req: Request, res: Response) => {
             .input("sid", mssql.Int, id).input("uid", mssql.Int, uid)
             .query("INSERT INTO story_assignees (story_id, user_id) VALUES (@sid, @uid)");
         }
-      } catch {}
+      } catch { }
     }
 
     const result = await getStoryWithDetails(id);
@@ -183,8 +239,21 @@ router.put("/:id", async (req: Request, res: Response) => {
   }
 });
 
-router.patch("/:id", async (req: Request, res: Response) => {
+router.patch("/:id", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check access
+    const hasAccess = await canAccessStory(userId, parseInt(req.params.id));
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "You cannot modify this story" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     const summary = req.body.summary || req.body.title;
     const { description, priority, storyPoints, epicId, sprintId, status, githubUrl, assigneeIds } = req.body;
@@ -192,8 +261,22 @@ router.patch("/:id", async (req: Request, res: Response) => {
     const r = pool.request().input("id", mssql.Int, id);
     if (summary) { sets.push("summary = @summary"); r.input("summary", mssql.NVarChar, summary); }
     if (description !== undefined) { sets.push("description = @desc"); r.input("desc", mssql.NVarChar, description); }
-    if (priority) { sets.push("priority = @priority"); r.input("priority", mssql.NVarChar, priority); }
-    if (status) { sets.push("status = @status"); r.input("status", mssql.NVarChar, status); }
+    if (priority) {
+      if (!isValidPriority(priority)) {
+        res.status(400).json({ error: "Bad request", message: `Invalid priority. Valid: ${VALID_PRIORITIES.join(', ')}` });
+        return;
+      }
+      sets.push("priority = @priority");
+      r.input("priority", mssql.NVarChar, priority);
+    }
+    if (status) {
+      if (!isValidStoryStatus(status)) {
+        res.status(400).json({ error: "Bad request", message: `Invalid status. Valid: ${VALID_STORY_STATUSES.join(', ')}` });
+        return;
+      }
+      sets.push("status = @status");
+      r.input("status", mssql.NVarChar, status);
+    }
     if (storyPoints !== undefined) { sets.push("story_points = @sp"); r.input("sp", mssql.Int, storyPoints ? parseInt(storyPoints) : null); }
     if (epicId !== undefined) { sets.push("epic_id = @epicId"); r.input("epicId", mssql.Int, epicId ? parseInt(epicId) : null); }
     if (sprintId !== undefined) {
@@ -214,10 +297,10 @@ router.patch("/:id", async (req: Request, res: Response) => {
             .input("sid", mssql.Int, id).input("uid", mssql.Int, uid)
             .query("INSERT INTO story_assignees (story_id, user_id) VALUES (@sid, @uid)");
         }
-      } catch {}
+      } catch { }
     }
 
-    const actorId = req.session?.userId;
+    const actorId = userId;
 
     if (status) {
       try {
@@ -234,7 +317,7 @@ router.patch("/:id", async (req: Request, res: Response) => {
         } else {
           await notify({ type: "kanban_action", title: "Story Status Changed", message: `Story ${storyName} moved to ${status.replace("_", " ")}`, entityId: id, entityType: "story", notifyManagers: true, excludeUserId: actorId });
         }
-      } catch {}
+      } catch { }
     }
 
     if (sprintId !== undefined && !status) {
@@ -242,7 +325,7 @@ router.patch("/:id", async (req: Request, res: Response) => {
         if (sprintId && sprintId !== null && sprintId !== "null") {
           await notify({ type: "task_assigned", title: "Story Added to Sprint", message: `A story was added to your sprint`, entityId: id, entityType: "story", notifyManagers: true, excludeUserId: actorId });
         }
-      } catch {}
+      } catch { }
     }
 
     const result = await getStoryWithDetails(id);
@@ -253,11 +336,29 @@ router.patch("/:id", async (req: Request, res: Response) => {
   }
 });
 
-router.patch("/:id/status", async (req: Request, res: Response) => {
+router.patch("/:id/status", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check access
+    const hasAccess = await canAccessStory(userId, parseInt(req.params.id));
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "You cannot modify this story" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     const { status } = req.body;
     if (!status) { res.status(400).json({ error: "Bad request", message: "Status required" }); return; }
+
+    if (!isValidStoryStatus(status)) {
+      res.status(400).json({ error: "Bad request", message: `Invalid status. Valid: ${VALID_STORY_STATUSES.join(', ')}` });
+      return;
+    }
 
     await pool.request()
       .input("id", mssql.Int, id).input("status", mssql.NVarChar, status)
@@ -266,7 +367,7 @@ router.patch("/:id/status", async (req: Request, res: Response) => {
     if (!result) { res.status(404).json({ error: "Not found", message: "Story not found" }); return; }
 
     try {
-      const actorId = req.session?.userId;
+      const actorId = userId;
       const storyName = `"${result.title}" (${result.storyId})`;
       const aIds = (result.assignees as any[]).map((a: any) => a.id);
 
@@ -278,7 +379,7 @@ router.patch("/:id/status", async (req: Request, res: Response) => {
       } else {
         await notify({ type: "kanban_action", title: "Story Status Changed", message: `Story ${storyName} moved to ${status.replace("_", " ")}`, entityId: id, entityType: "story", notifyManagers: true, excludeUserId: actorId });
       }
-    } catch {}
+    } catch { }
 
     res.json(result);
   } catch (e: any) {
@@ -286,11 +387,104 @@ router.patch("/:id/status", async (req: Request, res: Response) => {
   }
 });
 
-router.delete("/:id", async (req: Request, res: Response) => {
+router.delete("/:id", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check if admin
+    const userResult = await pool.request()
+      .input('id', mssql.Int, userId)
+      .query('SELECT TOP 1 job_position FROM users WHERE id = @id');
+
+    if (!userResult.recordset.length || userResult.recordset[0].job_position !== 'admin') {
+      res.status(403).json({ error: "Forbidden", message: "Only admins can delete stories" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     await pool.request().input("id", mssql.Int, id).query("DELETE FROM stories WHERE id = @id");
     res.json({ success: true, message: "Story deleted" });
+  } catch (e: any) {
+    res.status(500).json({ error: "Internal Server Error", message: e?.message || "Unknown error" });
+  }
+});
+
+// Drag & Drop endpoints for story status changes
+router.patch("/:id/move-status", authenticate, async (req: Request, res: Response) => {
+  try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check access
+    const hasAccess = await canAccessStory(userId, parseInt(req.params.id));
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "You cannot modify this story" });
+      return;
+    }
+
+    const id = parseInt(req.params.id);
+    const { toStatus } = req.body;
+
+    if (!toStatus || !isValidStoryStatus(toStatus)) {
+      res.status(400).json({ error: "Bad request", message: `Invalid status. Valid: ${VALID_STORY_STATUSES.join(', ')}` });
+      return;
+    }
+
+    await pool.request()
+      .input("id", mssql.Int, id)
+      .input("status", mssql.NVarChar, toStatus)
+      .query("UPDATE stories SET status = @status WHERE id = @id");
+
+    const result = await getStoryWithDetails(id);
+    res.json(result);
+  } catch (e: any) {
+    res.status(500).json({ error: "Internal Server Error", message: e?.message || "Unknown error" });
+  }
+});
+
+// Change story sprint (drag & drop from backlog to sprint and vice versa)
+router.patch("/:id/move-sprint", authenticate, async (req: Request, res: Response) => {
+  try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check if PO or admin
+    const hasAccess = await canAccessEpic(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can move stories between sprints" });
+      return;
+    }
+
+    const id = parseInt(req.params.id);
+    const { toSprintId, position } = req.body;
+
+    if (toSprintId === undefined) {
+      res.status(400).json({ error: "Bad request", message: "toSprintId required" });
+      return;
+    }
+
+    const updateQuery = toSprintId === null || toSprintId === "null"
+      ? "UPDATE stories SET sprint_id = NULL WHERE id = @id"
+      : "UPDATE stories SET sprint_id = @sprintId WHERE id = @id";
+
+    const r = pool.request().input("id", mssql.Int, id);
+    if (toSprintId && toSprintId !== "null") {
+      r.input("sprintId", mssql.Int, toSprintId);
+    }
+    await r.query(updateQuery);
+
+    const result = await getStoryWithDetails(id);
+    res.json(result);
   } catch (e: any) {
     res.status(500).json({ error: "Internal Server Error", message: e?.message || "Unknown error" });
   }

@@ -1,6 +1,7 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { pool, mssql, mapRow } from "../../lib/db/index";
 import { notify } from "../lib/notify";
+import { authenticate } from "../middlewares/auth";
 
 const router: IRouter = Router();
 
@@ -10,7 +11,7 @@ function g(row: any, snake: string): any {
   return row[camel];
 }
 
-router.get("/", async (req: Request, res: Response) => {
+router.get("/", authenticate, async (req: Request, res: Response) => {
   try {
     const { storyId, taskId, bugId } = req.query;
     const conditions: string[] = [];
@@ -31,7 +32,7 @@ router.get("/", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/", async (req: Request, res: Response) => {
+router.post("/", authenticate, async (req: Request, res: Response) => {
   try {
     const { text, storyId, taskId, bugId } = req.body;
     const userId = req.session?.userId;
@@ -72,7 +73,7 @@ router.post("/", async (req: Request, res: Response) => {
   }
 });
 
-router.delete("/:id", async (req: Request, res: Response) => {
+router.delete("/:id", authenticate, async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
     const userId = req.session?.userId;

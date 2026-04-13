@@ -1,6 +1,8 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { pool, mssql, mapRow } from "../../lib/db/index";
 import { comparePassword, hashPassword } from "../lib/auth";
+import { authenticate } from "../middlewares/auth";
+import { logger } from "../lib/logger";
 
 declare module "express-session" {
   interface SessionData {
@@ -34,12 +36,14 @@ router.post("/login", async (req: Request, res: Response) => {
     const hash = g(row, "password_hash");
     const valid = await comparePassword(password, hash);
     if (!valid) {
+      logger.warn({ username }, "Login failed: invalid credentials");
       res.status(401).json({ error: "Unauthorized", message: "Invalid credentials" });
       return;
     }
     req.session.userId = row.id;
     const user = mapRow(row);
     delete (user as any).passwordHash;
+    logger.info({ userId: row.id, username }, "User logged in successfully");
     res.json({ user, message: "Login successful" });
   } catch (e: any) {
     res.status(500).json({ error: "Internal Server Error", message: e?.message || "Unknown error" });
@@ -47,15 +51,16 @@ router.post("/login", async (req: Request, res: Response) => {
 });
 
 router.post("/logout", (req: Request, res: Response) => {
+  const userId = req.session?.userId;
   req.session.destroy(() => {
+    logger.info({ userId }, "User logged out");
     res.json({ success: true, message: "Logged out" });
   });
 });
 
-router.patch("/change-password", async (req: Request, res: Response) => {
+router.patch("/change-password", authenticate, async (req: Request, res: Response) => {
   try {
     const userId = req.session?.userId;
-    if (!userId) { res.status(401).json({ error: "Unauthorized" }); return; }
     const { currentPassword, newPassword } = req.body;
     if (!currentPassword || !newPassword) {
       res.status(400).json({ error: "Bad request", message: "currentPassword and newPassword required" });
@@ -72,6 +77,7 @@ router.patch("/change-password", async (req: Request, res: Response) => {
     const hash = g(result.recordset[0], "password_hash");
     const valid = await comparePassword(currentPassword, hash);
     if (!valid) {
+      logger.warn({ userId }, "Change password failed: invalid current password");
       res.status(401).json({ error: "Unauthorized", message: "Current password is incorrect" });
       return;
     }
@@ -81,18 +87,15 @@ router.patch("/change-password", async (req: Request, res: Response) => {
       .input("id", mssql.Int, userId)
       .input("hash", mssql.NVarChar, newHash)
       .query(`UPDATE users SET ${colName} = @hash WHERE id = @id`);
+    logger.info({ userId }, "Password changed successfully");
     res.json({ success: true, message: "Password changed successfully" });
   } catch (e: any) {
     res.status(500).json({ error: "Internal Server Error", message: e?.message || "Unknown error" });
   }
 });
 
-router.get("/me", async (req: Request, res: Response) => {
+router.get("/me", authenticate, async (req: Request, res: Response) => {
   try {
-    if (!req.session.userId) {
-      res.status(401).json({ error: "Unauthorized", message: "Not authenticated" });
-      return;
-    }
     const result = await pool.request()
       .input("id", mssql.Int, req.session.userId)
       .query("SELECT TOP 1 * FROM users WHERE id = @id");

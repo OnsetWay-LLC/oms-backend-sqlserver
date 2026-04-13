@@ -1,5 +1,6 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { pool, mssql, mapRows } from "../../lib/db/index";
+import { authenticate, requireRole } from "../middlewares/auth";
 
 const router: IRouter = Router();
 
@@ -9,7 +10,7 @@ function g(row: any, snake: string): any {
   return row[camel];
 }
 
-router.get("/kpis", async (_req: Request, res: Response) => {
+router.get("/kpis", authenticate, requireRole("admin"), async (_req: Request, res: Response) => {
   try {
     const q = await pool.request().query(`
       SELECT
@@ -67,7 +68,7 @@ router.get("/kpis", async (_req: Request, res: Response) => {
   }
 });
 
-router.get("/employee-performance", async (_req: Request, res: Response) => {
+router.get("/employee-performance", authenticate, requireRole("admin"), async (_req: Request, res: Response) => {
   try {
     const usersResult = await pool.request().query("SELECT * FROM users");
     const now = new Date();
@@ -98,7 +99,7 @@ router.get("/employee-performance", async (_req: Request, res: Response) => {
   }
 });
 
-router.get("/project-progress", async (_req: Request, res: Response) => {
+router.get("/project-progress", authenticate, requireRole("admin"), async (_req: Request, res: Response) => {
   try {
     const projectsResult = await pool.request().query("SELECT * FROM projects");
 
@@ -132,7 +133,7 @@ router.get("/project-progress", async (_req: Request, res: Response) => {
   }
 });
 
-router.get("/recent-activity", async (_req: Request, res: Response) => {
+router.get("/recent-activity", authenticate, requireRole("admin"), async (_req: Request, res: Response) => {
   try {
     const result = await pool.request().query("SELECT TOP 20 * FROM activity ORDER BY id DESC");
     const rows = await Promise.all(result.recordset.map(async (r: any) => {
@@ -156,7 +157,7 @@ router.get("/recent-activity", async (_req: Request, res: Response) => {
   }
 });
 
-router.get("/employee-kpis", async (_req: Request, res: Response) => {
+router.get("/employee-kpis", authenticate, requireRole("admin"), async (_req: Request, res: Response) => {
   try {
     const usersResult = await pool.request().query("SELECT * FROM users");
     const now = new Date();

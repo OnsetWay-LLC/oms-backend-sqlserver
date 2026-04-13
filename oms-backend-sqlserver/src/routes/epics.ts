@@ -1,5 +1,6 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { pool, mssql, mapRow } from "../../lib/db/index";
+import { authenticate, requireRole, canAccessEpic } from "../middlewares/auth";
 
 const router: IRouter = Router();
 
@@ -14,7 +15,8 @@ async function getEpicWithCount(epicId: number) {
   return { ...mapRow(eResult.recordset[0]), storiesCount: cResult.recordset[0].cnt };
 }
 
-router.get("/", async (req: Request, res: Response) => {
+// Get all epics
+router.get("/", authenticate, async (req: Request, res: Response) => {
   try {
     const projectId = req.query.projectId ? parseInt(req.query.projectId as string) : undefined;
     const r = pool.request();
@@ -28,13 +30,28 @@ router.get("/", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/", async (req: Request, res: Response) => {
+// Create epic - only PO or admin
+router.post("/", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check access
+    const hasAccess = await canAccessEpic(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can create epics" });
+      return;
+    }
+
     const { name, summary, projectId } = req.body;
     if (!name || !projectId) {
       res.status(400).json({ error: "Bad request", message: "Name and projectId required" });
       return;
     }
+
     const countResult = await pool.request().query("SELECT COUNT(*) AS cnt FROM epics");
     const epicId = `EP-${String((countResult.recordset[0]?.cnt ?? 0) + 1).padStart(3, "0")}`;
     const result = await pool.request()
@@ -52,7 +69,8 @@ router.post("/", async (req: Request, res: Response) => {
   }
 });
 
-router.get("/:id", async (req: Request, res: Response) => {
+// Get single epic
+router.get("/:id", authenticate, async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
     const result = await getEpicWithCount(id);
@@ -63,8 +81,22 @@ router.get("/:id", async (req: Request, res: Response) => {
   }
 });
 
-router.put("/:id", async (req: Request, res: Response) => {
+// Update epic - only PO or admin
+router.put("/:id", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check access
+    const hasAccess = await canAccessEpic(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can update epics" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     const { name, summary } = req.body;
     const sets: string[] = [];
@@ -80,8 +112,25 @@ router.put("/:id", async (req: Request, res: Response) => {
   }
 });
 
-router.delete("/:id", async (req: Request, res: Response) => {
+// Delete epic - only admin
+router.delete("/:id", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check if admin
+    const userResult = await pool.request()
+      .input('id', mssql.Int, userId)
+      .query('SELECT TOP 1 job_position FROM users WHERE id = @id');
+    
+    if (!userResult.recordset.length || userResult.recordset[0].job_position !== 'admin') {
+      res.status(403).json({ error: "Forbidden", message: "Only admins can delete epics" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     await pool.request().input("id", mssql.Int, id).query("DELETE FROM epics WHERE id = @id");
     res.json({ success: true, message: "Epic deleted" });

@@ -11,7 +11,7 @@ interface NotifyOptions {
   title: string;
   message: string;
   entityId?: number;
-  entityType?: "story" | "task" | "bug" | "sprint";
+  entityType?: "story" | "task" | "bug" | "sprint" | "project";
   recipientIds?: number[];
   notifyManagers?: boolean;
   excludeUserId?: number;

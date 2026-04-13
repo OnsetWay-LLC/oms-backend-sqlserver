@@ -152,6 +152,33 @@ CREATE TABLE users (
   if (await columnExists("bugs", "id") && !(await columnExists("bugs", "assigned_to_id"))) {
     await run("ALTER TABLE bugs ADD assigned_to_id INT REFERENCES users(id)");
   }
+  if (await columnExists("bugs", "id") && !(await columnExists("bugs", "bug_id"))) {
+    await run("ALTER TABLE bugs ADD bug_id NVARCHAR(50)");
+  }
+
+  // Tasks table migrations
+  if (await columnExists("tasks", "id")) {
+    if (!(await columnExists("tasks", "created_by_id"))) {
+      await run("ALTER TABLE tasks ADD created_by_id INT REFERENCES users(id) ON DELETE SET NULL");
+      console.log("  Added tasks.created_by_id");
+    }
+    if (!(await columnExists("tasks", "updated_by_id"))) {
+      await run("ALTER TABLE tasks ADD updated_by_id INT REFERENCES users(id) ON DELETE SET NULL");
+      console.log("  Added tasks.updated_by_id");
+    }
+    if (!(await columnExists("tasks", "is_archived"))) {
+      await run("ALTER TABLE tasks ADD is_archived BIT NOT NULL DEFAULT 0");
+      console.log("  Added tasks.is_archived");
+    }
+    if (!(await columnExists("tasks", "updated_at"))) {
+      await run("ALTER TABLE tasks ADD updated_at DATETIME2 NOT NULL DEFAULT GETDATE()");
+      console.log("  Added tasks.updated_at");
+    }
+    if (!(await columnExists("tasks", "github_url"))) {
+      await run("ALTER TABLE tasks ADD github_url NVARCHAR(500)");
+      console.log("  Added tasks.github_url");
+    }
+  }
 
   await run(`
 IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'projects')
@@ -164,6 +191,7 @@ CREATE TABLE projects (
   end_date    DATE,
   status      NVARCHAR(50) NOT NULL DEFAULT 'active' CHECK (status IN ('active','completed','on_hold')),
   github_url  NVARCHAR(500),
+  created_by_id INT REFERENCES users(id) ON DELETE SET NULL,
   created_at  DATETIME2 NOT NULL DEFAULT GETDATE()
 )`);
   console.log("  projects");
@@ -238,15 +266,20 @@ CREATE TABLE story_assignees (
   await run(`
 IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'tasks')
 CREATE TABLE tasks (
-  id          INT IDENTITY(1,1) PRIMARY KEY,
-  title       NVARCHAR(255)  NOT NULL,
-  description NVARCHAR(MAX),
-  project_id  INT REFERENCES projects(id) ON DELETE SET NULL,
-  start_date  DATETIME2,
-  end_date    DATETIME2,
-  priority    NVARCHAR(20) DEFAULT 'medium',
-  status      NVARCHAR(50) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','in_progress','submitted','completed')),
-  created_at  DATETIME2 NOT NULL DEFAULT GETDATE()
+  id            INT IDENTITY(1,1) PRIMARY KEY,
+  title         NVARCHAR(255)  NOT NULL,
+  description   NVARCHAR(MAX),
+  project_id    INT REFERENCES projects(id) ON DELETE SET NULL,
+  start_date    DATETIME2,
+  end_date      DATETIME2,
+  priority      NVARCHAR(20) DEFAULT 'medium',
+  status        NVARCHAR(50) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','in_progress','submitted','completed')),
+  created_by_id INT REFERENCES users(id) ON DELETE SET NULL,
+  updated_by_id INT REFERENCES users(id) ON DELETE SET NULL,
+  is_archived   BIT NOT NULL DEFAULT 0,
+  github_url    NVARCHAR(500),
+  created_at    DATETIME2 NOT NULL DEFAULT GETDATE(),
+  updated_at    DATETIME2 NOT NULL DEFAULT GETDATE()
 )`);
   console.log("  tasks");
 
@@ -277,6 +310,7 @@ CREATE TABLE task_submissions (
 IF NOT EXISTS (SELECT * FROM sys.tables WHERE name = 'bugs')
 CREATE TABLE bugs (
   id             INT IDENTITY(1,1) PRIMARY KEY,
+  bug_id         NVARCHAR(50)   NOT NULL UNIQUE,
   summary        NVARCHAR(500)  NOT NULL,
   description    NVARCHAR(MAX),
   status         NVARCHAR(50) NOT NULL DEFAULT 'open' CHECK (status IN ('open','in_progress','resolved')),

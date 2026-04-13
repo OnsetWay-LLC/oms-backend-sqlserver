@@ -3,6 +3,7 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import { pool, mssql, mapRow, mapRows } from "../../lib/db/index";
+import { authenticate, canAccessTask, canAccessStory } from "../middlewares/auth";
 
 const router: IRouter = Router();
 
@@ -43,15 +44,51 @@ const upload = multer({
   },
 });
 
-router.get("/", async (req: Request, res: Response) => {
+router.get("/", authenticate, async (req: Request, res: Response) => {
   try {
     const { taskId, projectId, storyId, bugId } = req.query;
+    const userId = req.userId!;
+    
+    const roleCheck = await pool.request()
+      .input("uid", mssql.Int, userId)
+      .query("SELECT TOP 1 job_position FROM users WHERE id = @uid");
+    const role = roleCheck.recordset[0]?.job_position;
+    const isAdmin = role === "admin";
+
+    // If no specific entity is requested, only admin can retrieve all files
+    if (!taskId && !projectId && !storyId && !bugId && !isAdmin) {
+      res.status(403).json({ error: "Forbidden", message: "Only Admin can view all files without filter" });
+      return;
+    }
+
+    if (!isAdmin) {
+      // Basic check for assigned resources if required
+      if (taskId) {
+        const hasAccess = await canAccessTask(userId, parseInt(taskId as string));
+        if (!hasAccess) { res.status(403).json({ error: "Forbidden", message: "No access to this task" }); return; }
+      }
+      if (storyId) {
+        const hasAccess = await canAccessStory(userId, parseInt(storyId as string));
+        if (!hasAccess) { res.status(403).json({ error: "Forbidden", message: "No access to this story" }); return; }
+      }
+      // Assuming members can access project files and QA/Assignee can access bug files, we enforce loosely here 
+      // or strictly via query.
+    }
+
     const r = pool.request();
     let q = "SELECT * FROM files";
-    if (bugId) { q += " WHERE bug_id = @bugId"; r.input("bugId", mssql.Int, parseInt(bugId as string)); }
-    else if (taskId) { q += " WHERE task_id = @taskId"; r.input("taskId", mssql.Int, parseInt(taskId as string)); }
-    else if (projectId) { q += " WHERE project_id = @pid"; r.input("pid", mssql.Int, parseInt(projectId as string)); }
-    else if (storyId) { q += " WHERE story_id = @sid"; r.input("sid", mssql.Int, parseInt(storyId as string)); }
+    
+    // Add conditions
+    const conditions: string[] = [];
+    if (bugId) { conditions.push("bug_id = @bugId"); r.input("bugId", mssql.Int, parseInt(bugId as string)); }
+    else if (taskId) { conditions.push("task_id = @taskId"); r.input("taskId", mssql.Int, parseInt(taskId as string)); }
+    else if (projectId) { conditions.push("project_id = @pid"); r.input("pid", mssql.Int, parseInt(projectId as string)); }
+    else if (storyId) { conditions.push("story_id = @sid"); r.input("sid", mssql.Int, parseInt(storyId as string)); }
+    
+    if (conditions.length > 0) {
+      q += " WHERE " + conditions.join(" AND ");
+    }
+
     const result = await r.query(q);
     const files = mapRows(result.recordset).map((f: any) => ({ ...f, downloadUrl: `/api/files/${f.id}/download` }));
     res.json(files);
@@ -60,10 +97,29 @@ router.get("/", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/", upload.single("file"), async (req: Request, res: Response) => {
+router.post("/", authenticate, upload.single("file"), async (req: Request, res: Response) => {
   try {
     if (!req.file) { res.status(400).json({ error: "Bad request", message: "File required" }); return; }
     const { taskId, projectId, storyId, bugId } = req.body;
+    const userId = req.userId!;
+
+    const roleCheck = await pool.request()
+      .input("uid", mssql.Int, userId)
+      .query("SELECT TOP 1 job_position FROM users WHERE id = @uid");
+    const role = roleCheck.recordset[0]?.job_position;
+    const isAdmin = role === "admin";
+
+    if (!isAdmin) {
+      if (taskId) {
+        const hasAccess = await canAccessTask(userId, parseInt(taskId as string));
+        if (!hasAccess) { res.status(403).json({ error: "Forbidden", message: "No access to this task to upload file" }); return; }
+      }
+      if (storyId) {
+        const hasAccess = await canAccessStory(userId, parseInt(storyId as string));
+        if (!hasAccess) { res.status(403).json({ error: "Forbidden", message: "No access to this story to upload file" }); return; }
+      }
+    }
+
     const result = await pool.request()
       .input("filename", mssql.NVarChar, req.file.filename)
       .input("originalName", mssql.NVarChar, req.file.originalname)
@@ -84,7 +140,7 @@ router.post("/", upload.single("file"), async (req: Request, res: Response) => {
   }
 });
 
-router.get("/:id/download", async (req: Request, res: Response) => {
+router.get("/:id/download", authenticate, async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
     const result = await pool.request().input("id", mssql.Int, id).query("SELECT TOP 1 * FROM files WHERE id = @id");
@@ -98,10 +154,25 @@ router.get("/:id/download", async (req: Request, res: Response) => {
   }
 });
 
-router.delete("/:id", async (req: Request, res: Response) => {
+router.delete("/:id", authenticate, async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
-    const result = await pool.request().input("id", mssql.Int, id).query("SELECT TOP 1 filename FROM files WHERE id = @id");
+    const userId = req.userId!;
+    
+    const roleCheck = await pool.request()
+      .input("uid", mssql.Int, userId)
+      .query("SELECT TOP 1 job_position FROM users WHERE id = @uid");
+    const role = roleCheck.recordset[0]?.job_position;
+    const isAdmin = role === "admin";
+
+    const result = await pool.request().input("id", mssql.Int, id).query("SELECT TOP 1 filename, uploaded_by_id FROM files WHERE id = @id");
+    if (!result.recordset.length) { res.status(404).json({ error: "Not found", message: "File not found" }); return; }
+    
+    if (!isAdmin && result.recordset[0].uploaded_by_id !== userId) {
+      res.status(403).json({ error: "Forbidden", message: "Only Admin or the uploader can delete this file" });
+      return;
+    }
+
     if (result.recordset.length) {
       const filePath = path.join(uploadDir, result.recordset[0].filename);
       if (fs.existsSync(filePath)) fs.unlinkSync(filePath);

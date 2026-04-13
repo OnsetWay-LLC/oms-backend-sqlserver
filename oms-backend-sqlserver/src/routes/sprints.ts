@@ -1,6 +1,8 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { pool, mssql, mapRow, mapRows } from "../../lib/db/index";
 import { notify } from "../lib/notify";
+import { authenticate, canAccessSprint } from "../middlewares/auth";
+import { isValidSprintStatus, VALID_SPRINT_STATUSES, VALID_SPRINT_DURATIONS } from "../lib/constants";
 
 const router: IRouter = Router();
 
@@ -26,7 +28,7 @@ async function getSprintWithCount(sprintId: number) {
   return { ...mapRow(sResult.recordset[0]), storiesCount };
 }
 
-router.get("/", async (req: Request, res: Response) => {
+router.get("/", authenticate, async (req: Request, res: Response) => {
   try {
     const projectId = req.query.projectId ? parseInt(req.query.projectId as string) : undefined;
     const r = pool.request();
@@ -40,11 +42,30 @@ router.get("/", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/", async (req: Request, res: Response) => {
+router.post("/", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check if PO or admin
+    const hasAccess = await canAccessSprint(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can create sprints" });
+      return;
+    }
+
     const { name, duration, startDate, endDate, projectId, goal, status } = req.body;
     if (!name || !projectId) {
       res.status(400).json({ error: "Bad request", message: "Name and projectId are required" });
+      return;
+    }
+
+    // Validate duration
+    if (duration && !VALID_SPRINT_DURATIONS.includes(duration)) {
+      res.status(400).json({ error: "Bad request", message: `Invalid duration. Valid: ${VALID_SPRINT_DURATIONS.join(', ')} weeks` });
       return;
     }
 
@@ -91,7 +112,7 @@ router.post("/", async (req: Request, res: Response) => {
   }
 });
 
-router.get("/:id/report", async (req: Request, res: Response) => {
+router.get("/:id/report", authenticate, async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
 
@@ -184,7 +205,7 @@ router.get("/:id/report", async (req: Request, res: Response) => {
   }
 });
 
-router.get("/:id", async (req: Request, res: Response) => {
+router.get("/:id", authenticate, async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id);
     const result = await getSprintWithCount(id);
@@ -195,8 +216,15 @@ router.get("/:id", async (req: Request, res: Response) => {
   }
 });
 
-router.put("/:id", async (req: Request, res: Response) => {
+router.put("/:id", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.userId!;
+    const hasAccess = await canAccessSprint(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can modify sprints" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     const { name, duration, startDate, endDate, goal, status } = req.body;
     const sets: string[] = [];
@@ -235,8 +263,15 @@ router.put("/:id", async (req: Request, res: Response) => {
   }
 });
 
-router.patch("/:id", async (req: Request, res: Response) => {
+router.patch("/:id", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.userId!;
+    const hasAccess = await canAccessSprint(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can modify sprints" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     const { name, duration, startDate, endDate, goal, status } = req.body;
     const sets: string[] = [];
@@ -282,8 +317,15 @@ router.patch("/:id", async (req: Request, res: Response) => {
   }
 });
 
-router.delete("/:id", async (req: Request, res: Response) => {
+router.delete("/:id", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.userId!;
+    const hasAccess = await canAccessSprint(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can delete sprints" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     await pool.request().input("id", mssql.Int, id).query("DELETE FROM sprints WHERE id = @id");
     res.json({ success: true, message: "Sprint deleted" });
@@ -292,8 +334,15 @@ router.delete("/:id", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/:id/start", async (req: Request, res: Response) => {
+router.post("/:id/start", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.userId!;
+    const hasAccess = await canAccessSprint(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can start sprints" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     let result: any;
     try {
@@ -319,8 +368,15 @@ router.post("/:id/start", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/:id/complete", async (req: Request, res: Response) => {
+router.post("/:id/complete", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.userId!;
+    const hasAccess = await canAccessSprint(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can complete sprints" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     try {
       await pool.request().input("sid", mssql.Int, id)
@@ -350,14 +406,94 @@ router.post("/:id/complete", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/:id/stories", async (req: Request, res: Response) => {
+router.post("/:id/stories", authenticate, async (req: Request, res: Response) => {
   try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check if PO or admin
+    const hasAccess = await canAccessSprint(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can add stories to sprint" });
+      return;
+    }
+
     const id = parseInt(req.params.id);
     const { storyId } = req.body;
     await pool.request()
       .input("sid", mssql.Int, id).input("storyId", mssql.Int, parseInt(storyId))
       .query("UPDATE stories SET sprint_id = @sid, status = 'todo' WHERE id = @storyId");
     res.json({ success: true, message: "Story added to sprint" });
+  } catch (e: any) {
+    res.status(500).json({ error: "Internal Server Error", message: e?.message || "Unknown error" });
+  }
+});
+
+// Drag & Drop endpoints for Agile board
+router.patch("/:id/move-story", authenticate, async (req: Request, res: Response) => {
+  try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check if PO or admin
+    const hasAccess = await canAccessSprint(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can move stories" });
+      return;
+    }
+
+    const sprintId = parseInt(req.params.id);
+    const { storyId, position } = req.body;
+    
+    if (!storyId || position === undefined) {
+      res.status(400).json({ error: "Bad request", message: "storyId and position required" });
+      return;
+    }
+
+    await pool.request()
+      .input("sprintId", mssql.Int, sprintId)
+      .input("storyId", mssql.Int, storyId)
+      .query("UPDATE stories SET sprint_id = @sprintId WHERE id = @storyId");
+    
+    res.json({ success: true, message: "Story moved successfully" });
+  } catch (e: any) {
+    res.status(500).json({ error: "Internal Server Error", message: e?.message || "Unknown error" });
+  }
+});
+
+// Move story from sprint to backlog
+router.patch("/:id/move-to-backlog", authenticate, async (req: Request, res: Response) => {
+  try {
+    const userId = req.session?.userId;
+    if (!userId) {
+      res.status(401).json({ error: "Unauthorized", message: "User ID required" });
+      return;
+    }
+
+    // Check if PO or admin
+    const hasAccess = await canAccessSprint(userId);
+    if (!hasAccess) {
+      res.status(403).json({ error: "Forbidden", message: "Only Product Owners can move stories" });
+      return;
+    }
+
+    const { storyId } = req.body;
+    if (!storyId) {
+      res.status(400).json({ error: "Bad request", message: "storyId required" });
+      return;
+    }
+
+    await pool.request()
+      .input("storyId", mssql.Int, storyId)
+      .query("UPDATE stories SET sprint_id = NULL, status = 'todo' WHERE id = @storyId");
+    
+    res.json({ success: true, message: "Story moved to backlog successfully" });
   } catch (e: any) {
     res.status(500).json({ error: "Internal Server Error", message: e?.message || "Unknown error" });
   }
